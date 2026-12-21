@@ -1,4 +1,4 @@
-// NEWS-TODAY-ENGINE v5.0.0
+// NEWS-TODAY-ENGINE v5.1.0
 // Category and all-news refresh actions; importance-based ranking retained.
 // Large: all five categories. Medium: two categories (parameter selects starting category).
 // Small: one category. Optional parameter: 교육 / 과학기술 / AI / 경제 / 기타
@@ -55,10 +55,25 @@ function cachedFeed(cat){const data=readJSON(fm.joinPath(dir,`${categories.index
 const previous=readJSON(statePath);
 const target=chosen.find(c=>action===`refresh-${categories.indexOf(c)}`);
 const manual=!!target||action==='refresh-all';
+// A manually dismissed article is hidden across all widget configurations until local midnight.
+const day=new Date(now);
+const dayKey=day.getFullYear()+'-'+(day.getMonth()+1)+'-'+day.getDate();
+const dismissPath=fm.joinPath(dir,'dismissed-today.json');
+const storedDismissals=readJSON(dismissPath);
+const dismissed=new Set(storedDismissals?.day===dayKey&&Array.isArray(storedDismissals.keys)?storedDismissals.keys:[]);
+function isDismissed(item){return !!item&&(dismissed.has('t:'+normalize(item.title))||dismissed.has('u:'+item.url));}
+if(manual){
+  for(const cat of chosen){
+    if(action!=='refresh-all'&&cat!==target)continue;
+    const old=previous?.rows?.find(r=>r.name===cat.name)?.item;
+    if(old){dismissed.add('t:'+normalize(old.title));dismissed.add('u:'+old.url);}
+  }
+}
+saveJSON(dismissPath,{day:dayKey,keys:[...dismissed]});
 // Some Scriptable versions run an additional normal render after an action.
 // Reuse the action result briefly rather than fetching the other categories.
-const replay=!manual&&previous?.manualAt&&now-previous.manualAt<90000;
-const keepCached=(cat)=>{const old=previous?.rows?.find(r=>r.name===cat.name);return !manual&&old?.feed?.updated&&now-old.feed.updated<30*60000&&old.item&&old.item.date>=now-168*hour;};
+const replay=!manual&&storedDismissals?.day===dayKey&&previous?.manualAt&&now-previous.manualAt<90000;
+const keepCached=(cat)=>{const old=previous?.rows?.find(r=>r.name===cat.name);return !manual&&old?.feed?.updated&&now-old.feed.updated<30*60000&&old.item&&!isDismissed(old.item)&&old.item.date>=now-168*hour;};
 const feeds=await Promise.all(chosen.map(async cat=>{
   const old=previous?.rows?.find(r=>r.name===cat.name);
   if((target&&cat!==target)||replay||keepCached(cat))return old?.feed||cachedFeed(cat);
@@ -71,33 +86,25 @@ const fixed=new Map();
 for(const cat of chosen){
   if((target&&cat!==target)||replay||keepCached(cat)){
     const old=previous?.rows?.find(r=>r.name===cat.name);
-    if(old){fixed.set(cat.name,old);if(old.item){used.add(normalize(old.item.title));used.add(old.item.url);}}
+    if(old&&!isDismissed(old.item)){fixed.set(cat.name,old);if(old.item){used.add(normalize(old.item.title));used.add(old.item.url);}}
   }
 }
 const rows=chosen.map((cat,i)=>{
-  const old=fixed.get(cat.name);if(old)return {cat,item:old.item,feed:old.feed,rankedTop:old.rankedTop};
+  const old=fixed.get(cat.name);if(old)return {cat,item:old.item,feed:old.feed,rankedTop:old.rankedTop,exhausted:old.exhausted};
   let items=feeds[i].items;
   if(cat.name==='기타')items=items.filter(x=>!categories.slice(0,4).some(c=>c.pattern.test(x.title)));
   else if(cat.name==='과학기술')items=items.filter(x=>!categories[2].pattern.test(x.title));
   const matching=cat.pattern?items.filter(x=>cat.pattern.test(x.title)):items;
   const pool=matching.length?matching:items;
-  const ranked=scoreArticles(pool,cat).filter(x=>!used.has(normalize(x.title))&&!used.has(x.url));
-  const oldItem=previous?.rows?.find(r=>r.name===cat.name)?.item;
-  let item=ranked[0];
-  // A category tap moves to the next ranked story when the current top story is unchanged.
-  // If the feed has a new top story, show that first; otherwise cycle in rank order.
-  if(target===cat&&oldItem&&ranked.length){
-    const index=ranked.findIndex(x=>normalize(x.title)===normalize(oldItem.title)||x.url===oldItem.url);
-    const oldRank=previous?.rows?.find(r=>r.name===cat.name)?.rankedTop;
-    const top=normalize(ranked[0].title);
-    if(index>=0&&(!oldRank||oldRank===top))item=ranked[(index+1)%ranked.length];
-  }
+  const ranked=scoreArticles(pool,cat).filter(x=>!isDismissed(x)&&!used.has(normalize(x.title))&&!used.has(x.url));
+  const item=ranked[0];
+  const exhausted= !item&&pool.some(isDismissed);
   const rankedTop=ranked[0]?normalize(ranked[0].title):null;
   if(item){used.add(normalize(item.title));used.add(item.url);}
-  return {cat,item,feed:feeds[i],rankedTop};
+  return {cat,item,feed:feeds[i],rankedTop,exhausted};
 });
 // Only persist the display data, not regexes or scoring helper sets.
-saveJSON(statePath,{manualAt:manual?now:replay?previous.manualAt:0,rows:rows.map(r=>({name:r.cat.name,item:r.item?{title:r.item.title,source:r.item.source,url:r.item.url,date:r.item.date}:null,feed:r.feed,rankedTop:r.rankedTop}))});
+saveJSON(statePath,{manualAt:manual?now:replay?previous.manualAt:0,rows:rows.map(r=>({name:r.cat.name,item:r.item?{title:r.item.title,source:r.item.source,url:r.item.url,date:r.item.date}:null,feed:r.feed,rankedTop:r.rankedTop,exhausted:r.exhausted}))});
 const w=new ListWidget();w.backgroundColor=bg;w.setPadding(12,16,11,16);w.refreshAfterDate=new Date(Date.now()+(feeds.some(f=>f.stale)?15:30)*60000);
 function txt(parent,s,n,color=primary,weight='regular',lines=1){const t=parent.addText(s);t.font=weight==='bold'?Font.boldSystemFont(n):weight==='semibold'?Font.semiboldSystemFont(n):Font.systemFont(n);t.textColor=color;t.lineLimit=lines;t.minimumScaleFactor=0.88;return t;}
 function line(parent){const s=parent.addStack();s.size=new Size(0,1);s.backgroundColor=separator;}
@@ -121,15 +128,15 @@ const header=w.addStack();header.centerAlignContent();txt(header,'뉴스',24,acc
 if(!small){const date=new Date(now);const dow=['일','월','화','수','목','금','토'][date.getDay()];txt(header,`${date.getMonth()+1}월 ${date.getDate()}일 ${dow}요일`,11,secondary,'semibold');header.addSpacer(8);refreshControl(header,'refresh-all','전체 뉴스 새로고침');}
 w.addSpacer(small?8:5);
 for(let i=0;i<rows.length;i++){
-  const {cat,item,feed}=rows[i];const row=w.addStack();row.centerAlignContent();
+  const {cat,item,feed,exhausted}=rows[i];const row=w.addStack();row.centerAlignContent();
   const content=row.addStack();content.layoutVertically();content.url=item?.url||urls(cat).page;
   const meta=content.addStack();meta.centerAlignContent();txt(meta,cat.name,11,accent,'bold');meta.addSpacer(6);
   if(item)txt(meta,[item.source,age(item.date)].filter(Boolean).join(' · '),10,secondary);
   if(!small&&feed.updated){meta.addSpacer(4);txt(meta,`${clockSeconds(feed.updated)}${feed.stale?' 실패':''}`,9,secondary);}
-  content.addSpacer(2);txt(content,item?.title||(feed.stale?'뉴스를 불러오지 못했습니다.':'표시할 기사가 없습니다.'),small?16:13,primary,'semibold',2);
+  content.addSpacer(2);txt(content,item?.title||(exhausted?'오늘은 남은 새 기사가 없습니다.':feed.stale?'뉴스를 불러오지 못했습니다.':'표시할 기사가 없습니다.'),small?16:13,primary,'semibold',2);
   if(!small){row.addSpacer();refreshControl(row,`refresh-${categories.indexOf(cat)}`,`${cat.name} 뉴스 새로고침`);}
   if(i<rows.length-1){w.addSpacer(3);line(w);w.addSpacer(3);}
 }
-w.addSpacer();const footer=w.addStack();footer.centerAlignContent();txt(footer,`중요도순 · 5.0.0${updateStatus==='offline'?' 저장본':updateStatus==='local'?' 미연결':''}`,9,secondary);footer.addSpacer();const times=rows.map(r=>r.feed.updated).filter(Boolean);const failed=rows.some(r=>r.feed.stale);if(times.length)txt(footer,`${clockSeconds(Math.max(...times))} ${failed?'일부 갱신 실패':'업데이트'}`,9,secondary);else txt(footer,'연결 확인',9,secondary);
+w.addSpacer();const footer=w.addStack();footer.centerAlignContent();txt(footer,`중요도순 · 5.1.0${updateStatus==='offline'?' 저장본':updateStatus==='local'?' 미연결':''}`,9,secondary);footer.addSpacer();const times=rows.map(r=>r.feed.updated).filter(Boolean);const failed=rows.some(r=>r.feed.stale);if(times.length)txt(footer,`${clockSeconds(Math.max(...times))} ${failed?'일부 갱신 실패':'업데이트'}`,9,secondary);else txt(footer,'연결 확인',9,secondary);
 if(small)w.url=rows[0].item?.url||urls(chosen[0]).page;
 return {widget:w,family};
